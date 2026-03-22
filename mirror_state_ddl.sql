@@ -46,8 +46,10 @@ CREATE TABLE dbo.MetadataOpenMirroring (
     --
     --   Suitable for:  small lookup / reference tables that load in seconds.
     --   Not suitable:  large fact tables — use watermark-based incremental
-    --                  replication instead (IsFullDailyLoad = 0).
-    IsFullDailyLoad         BIT             NOT NULL DEFAULT 0,
+    --                  replication instead (LoadType = 'Incremental').
+    LoadType                NVARCHAR(20)    NOT NULL DEFAULT 'Incremental'
+        CONSTRAINT CK_MetadataOpenMirroring_LoadType
+            CHECK (LoadType IN ('Full', 'Incremental')),
 
     -- ── State (managed by the script — do not edit except NeedsReseed) ────────
     WatermarkValue          DATETIME2(7)    NULL,       -- NULL = full load pending
@@ -73,16 +75,16 @@ GO
 INSERT INTO dbo.MetadataOpenMirroring
     (TableKey, SourceDatabase, SourceSchema, SourceTable,
      PrimaryKey, WatermarkCol, NullWatermarkSentinel,
-     InitialLoadChunkDays, IsFullDailyLoad, IsActive)
+     InitialLoadChunkDays, LoadType, IsActive)
 VALUES
     ('abc.dbo.SalesFact', 'abc', 'dbo', 'SalesFact',
      'SalesKey', '_LastUpdatetime', '1900-01-01',
-     30, 0, 1);
+     30, 'Incremental', 1);
 
 -- Small lookup table example (full daily reload acceptable):
 -- ('abc.dbo.DimCurrency', 'abc', 'dbo', 'DimCurrency',
 --  'CurrencyKey', '_LastUpdatetime', '1900-01-01',
---  NULL, 1, 1);
+--  NULL, 'Full', 1);
 GO
 
 -- ── Schema-drift reseed ───────────────────────────────────────────────────────

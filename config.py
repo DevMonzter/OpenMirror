@@ -44,10 +44,10 @@ BATCH_SIZE          = 500_000
 PARQUET_COMPRESSION = "snappy"   # snappy | gzip | zstd
 
 # ── Full daily reload gap warning ─────────────────────────────────────────────
-# If a table with IsFullDailyLoad=1 completed its previous run in more than
+# If a table with LoadType='Full' completed its previous run in more than
 # this many seconds, the script logs a WARNING before purging the folder.
 # This flags tables whose reload time has grown past an acceptable gap window.
-FULL_RELOAD_GAP_WARN_SECONDS = int(os.getenv("FULL_RELOAD_GAP_WARN_SECONDS", "30"))
+FULL_LOAD_GAP_WARN_SECONDS = int(os.getenv("FULL_LOAD_GAP_WARN_SECONDS", "30"))
 
 # ── Local paths on the gateway machine ───────────────────────────────────────
 LOG_PATH = r"C:\mirror\logs\mirror_fabric.log"

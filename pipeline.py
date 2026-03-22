@@ -8,9 +8,9 @@ connections, making it safe to execute concurrently in a thread pool.
 
 Control flow
 ────────────
-    1.  IsFullDailyLoad = 1  →  auto-trigger a reseed on every run
+    1.  LoadType = 'Full'    →  auto-trigger a reseed on every run
             ⚠  Gap warning: if the previous run took longer than
-               FULL_RELOAD_GAP_WARN_SECONDS, log a WARNING before purging.
+               FULL_LOAD_GAP_WARN_SECONDS, log a WARNING before purging.
                The Delta table will be unavailable for the duration of the
                upload.  Only use this for small tables.
 
@@ -62,7 +62,7 @@ def run_table(
         watermark_col            "_LastUpdatetime"
         null_watermark_sentinel  "1900-01-01"
         initial_load_chunk_days  30
-        is_full_daily_load       False
+        load_type                'Full' | 'Incremental'
         watermark_value          datetime | None
         file_seq                 int
         needs_reseed             bool
@@ -76,7 +76,7 @@ def run_table(
     wm_col                  = table_def["watermark_col"]
     sentinel                = str(table_def["null_watermark_sentinel"])
     initial_load_chunk_days = table_def["initial_load_chunk_days"]
-    is_full_daily_load      = bool(table_def["is_full_daily_load"])
+    load_type               = table_def["load_type"]   # 'Full' | 'Incremental'
     last_wm                 = table_def["watermark_value"]
     next_seq                = (table_def["file_seq"] or 0) + 1
     needs_reseed            = bool(table_def["needs_reseed"])
@@ -88,7 +88,7 @@ def run_table(
     log.info(
         f"┌── {table_key}  "
         f"[{source_database}].[{source_schema}].[{source_table}]  "
-        f"full_daily={is_full_daily_load}  reseed={needs_reseed}"
+        f"load_type={load_type}  reseed={needs_reseed}"
     )
 
     # Each thread opens its own state connection
@@ -96,14 +96,14 @@ def run_table(
 
     try:
         # ── 1. Full daily reload: auto-trigger reseed every run ───────────────
-        if is_full_daily_load:
-            if prev_duration and prev_duration > config.FULL_RELOAD_GAP_WARN_SECONDS:
+        if load_type == 'Full':
+            if prev_duration and prev_duration > config.FULL_LOAD_GAP_WARN_SECONDS:
                 log.warning(
-                    f"  [GAP WARNING] {table_key} is marked IsFullDailyLoad=1 but "
+                    f"  [GAP WARNING] {table_key} has LoadType='Full' but "
                     f"the previous run took {prev_duration}s, which exceeds the "
-                    f"{config.FULL_RELOAD_GAP_WARN_SECONDS}s gap tolerance.  "
+                    f"{config.FULL_LOAD_GAP_WARN_SECONDS}s gap tolerance.  "
                     f"The Delta table will be unavailable for a similar duration.  "
-                    f"Consider switching to watermark-based incremental replication."
+                    f"Consider switching LoadType to 'Incremental'."
                 )
             needs_reseed = True   # fall through to the reseed block below
 
