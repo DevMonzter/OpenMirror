@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Logs
+logs/
+
+# Temp Parquet staging files
+tmp/
+
+# Local state (only relevant if you ever switch back to SQLite for testing)
+*.db
+
+# Secrets — never commit these
+.env
+*.env
+
+# OS
+.DS_Store
+Thumbs.db
