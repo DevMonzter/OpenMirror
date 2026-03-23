@@ -4,25 +4,22 @@ pipeline.py
 Orchestrates the end-to-end replication of a single table.
 
 Each call to run_table() is self-contained and opens its own database
-connections, making it safe to execute concurrently in a thread pool.
+connections, making it safe to call concurrently from a ThreadPoolExecutor.
+
+Data flow
+─────────
+    SQL Server  ──pyodbc──►  PyArrow Table  ──DuckDB──►  OneLake Landing Zone
+                                                          (abfss:// direct write)
+
+No local staging file is created.  DuckDB's Azure extension writes each
+Parquet batch directly to OneLake over HTTPS in a single operation.
 
 Control flow
 ────────────
-    1.  LoadType = 'Full'    →  auto-trigger a reseed on every run
-            ⚠  Gap warning: if the previous run took longer than
-               FULL_LOAD_GAP_WARN_SECONDS, log a WARNING before purging.
-               The Delta table will be unavailable for the duration of the
-               upload.  Only use this for small tables.
-
-    2.  NeedsReseed = 1      →  operator-triggered reseed (schema drift)
-            Purges the Landing Zone folder, resets state, proceeds with
-            a full load.
-
-    3.  WatermarkValue NULL  →  initial full load (first ever run, or post-reseed)
-            Uses date-range chunking (InitialLoadChunkDays).
-
-    4.  WatermarkValue set   →  incremental run
-            Uses OFFSET/FETCH paging on changed rows only.
+    1.  LoadType = 'Full'   →  auto-reseed on every run  (gap warning if slow)
+    2.  NeedsReseed = 1     →  operator-triggered reseed  (schema drift)
+    3.  WatermarkValue NULL →  initial full load via date-range chunking
+    4.  WatermarkValue set  →  incremental OFFSET/FETCH on changed rows only
 """
 
 import logging
@@ -31,7 +28,6 @@ from datetime import datetime
 from pathlib import Path
 
 import pyodbc
-from azure.storage.filedatalake import DataLakeServiceClient
 
 import config
 from db import source as src
@@ -42,16 +38,12 @@ from onelake import parquet_writer as pw
 log = logging.getLogger(__name__)
 
 
-def run_table(
-    table_def: dict,
-    fs_client: DataLakeServiceClient,
-    tmp_dir: Path,
-) -> None:
+def run_table(table_def: dict) -> None:
     """
     Mirrors a single table end-to-end.
 
-    Opens its own state-store connection so this function is thread-safe
-    and can be called concurrently from a ThreadPoolExecutor in main.py.
+    Opens its own state-store connection — thread-safe, no shared state.
+    DuckDB connections are managed per-thread inside parquet_writer.py.
 
     table_def keys (verbatim from MetadataOpenMirroring, snake_case mapped):
         table_key                "abc.dbo.SalesFact"
@@ -83,7 +75,8 @@ def run_table(
     prev_duration           = table_def["last_run_duration_seconds"]
     table_folder            = table_key
 
-    run_start = time.perf_counter()
+    run_start  = time.perf_counter()
+    state_conn = state.open_state_conn()
 
     log.info(
         f"┌── {table_key}  "
@@ -91,35 +84,31 @@ def run_table(
         f"load_type={load_type}  reseed={needs_reseed}"
     )
 
-    # Each thread opens its own state connection
-    state_conn = state.open_state_conn()
-
     try:
-        # ── 1. Full daily reload: auto-trigger reseed every run ───────────────
+        # ── 1. Full daily reload: auto-trigger reseed ─────────────────────────
         if load_type == 'Full':
             if prev_duration and prev_duration > config.FULL_LOAD_GAP_WARN_SECONDS:
                 log.warning(
                     f"  [GAP WARNING] {table_key} has LoadType='Full' but "
                     f"the previous run took {prev_duration}s, which exceeds the "
                     f"{config.FULL_LOAD_GAP_WARN_SECONDS}s gap tolerance.  "
-                    f"The Delta table will be unavailable for a similar duration.  "
                     f"Consider switching LoadType to 'Incremental'."
                 )
-            needs_reseed = True   # fall through to the reseed block below
+            needs_reseed = True
 
         # ── 2. Reseed: purge Landing Zone, reset state ────────────────────────
         if needs_reseed:
             log.info("  [RESEED] Purging Landing Zone …")
-            lz.purge_folder(fs_client, table_folder)
+            lz.purge_folder(table_folder)
             state.reset_for_reseed(state_conn, table_key)
             last_wm  = None
             next_seq = 1
             log.info("  [RESEED] State reset — proceeding with full load.")
 
-        # ── 3. Write _metadata.json (once; recreated after reseed) ───────────
-        lz.ensure_metadata_json(fs_client, table_folder, pk_list)
+        # ── 3. Ensure _metadata.json ──────────────────────────────────────────
+        lz.ensure_metadata_json(table_folder, pk_list)
 
-        # ── 4. Extract and upload ─────────────────────────────────────────────
+        # ── 4. Extract and write directly to OneLake via DuckDB ──────────────
         is_initial_load = (last_wm is None)
         log.info(
             f"  Mode: {'INITIAL FULL LOAD' if is_initial_load else 'INCREMENTAL'}"
@@ -127,7 +116,7 @@ def run_table(
         )
 
         src_conn       = src.open_source_conn(source_database)
-        files_uploaded = 0
+        files_written  = 0
         rows_processed = 0
         latest_wm: datetime | None = last_wm
 
@@ -142,37 +131,35 @@ def run_table(
                 batch_size=config.BATCH_SIZE,
                 initial_load_chunk_days=initial_load_chunk_days,
             ):
-                # Initial load  → no __rowMarker__ (Open Mirroring treats as INSERT)
-                # Incremental   → __rowMarker__ = 4 (UPSERT keyed on pk_list)
+                # Incremental → add UPSERT marker; initial load → omit it
                 if not is_initial_load:
                     arrow_batch = pw.add_upsert_marker(arrow_batch)
 
-                local_file = tmp_dir / f"{table_key.replace('.', '_')}_{next_seq:020d}.parquet"
-                pw.write(arrow_batch, local_file)
-                lz.upload_parquet(fs_client, table_folder, next_seq, local_file)
+                # DuckDB writes directly to OneLake — no local file created
+                pw.write(arrow_batch, table_folder, next_seq)
 
                 rows_processed += len(arrow_batch)
-                files_uploaded += 1
+                files_written  += 1
                 latest_wm       = batch_max_wm
                 duration_so_far = int(time.perf_counter() - run_start)
 
+                # Commit progress after every successful remote write
                 state.save_batch_success(
                     state_conn, table_key, latest_wm, next_seq,
-                    rows_processed, files_uploaded, duration_so_far,
+                    rows_processed, files_written, duration_so_far,
                 )
                 next_seq += 1
-                local_file.unlink(missing_ok=True)
 
         finally:
             src_conn.close()
 
-        if files_uploaded == 0:
+        if files_written == 0:
             log.info("  Nothing to do — already up to date.")
             state.save_skipped(state_conn, table_key)
         else:
             elapsed = int(time.perf_counter() - run_start)
             log.info(
-                f"  ✓ {rows_processed:,} rows, {files_uploaded} file(s)  "
+                f"  ✓ {rows_processed:,} rows, {files_written} file(s) "
                 f"in {elapsed}s.  "
                 f"New watermark: {latest_wm.isoformat() if latest_wm else 'N/A'}"
             )

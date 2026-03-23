@@ -8,10 +8,10 @@ Concurrency model
 Tables are mirrored in parallel using a ThreadPoolExecutor capped at
 MAX_CONCURRENT_TABLES (default 40, set in config.py).
 
-Each worker thread calls pipeline.run_table(), which opens its own SQL Server
-and Fabric SQL connections — there is no shared mutable state between threads.
-The OneLake ADLS client (fs_client) is shared across threads; the Azure SDK
-is thread-safe for concurrent upload operations.
+Each worker thread calls pipeline.run_table(), which opens its own SQL Server,
+Fabric SQL, and DuckDB connections — there is no shared mutable state.
+DuckDB writes Parquet directly to OneLake via abfss://, so no shared ADLS
+client or local staging directory is needed.
 
 With 150 tables and 40 workers the scheduler fills the pool immediately and
 processes tables in waves as workers complete, so at steady state roughly 40
@@ -20,13 +20,11 @@ tables are in flight at any moment.
 
 import logging
 import logging.handlers
+from pathlib import Path
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
-
 import config
 from db import state_store as state
-from onelake.client import build_client
 from pipeline import run_table
 
 
@@ -51,10 +49,6 @@ def setup_logging() -> None:
 def main() -> None:
     log = logging.getLogger(__name__)
 
-    tmp_dir = Path(config.TMP_DIR)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    fs_client  = build_client()               # shared; Azure SDK is thread-safe
     state_conn = state.open_state_conn()      # used only to read the table list
 
     try:
@@ -80,7 +74,7 @@ def main() -> None:
     ) as pool:
         # Submit all tables upfront; the pool queues any beyond MAX_CONCURRENT_TABLES
         futures = {
-            pool.submit(run_table, table_def, fs_client, tmp_dir): table_def["table_key"]
+            pool.submit(run_table, table_def): table_def["table_key"]
             for table_def in tables
         }
 
